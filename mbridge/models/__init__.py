@@ -31,6 +31,7 @@ from .glm4_vl import Glm4VLBridgeMoe, Glm4VLBridgeDense
 from .gemma3 import Gemma3Bridge
 from .internvl3 import InternVL3Bridge
 from .qwen3_vl import Qwen3VLBridge, Qwen3VLMoEBridge
+from .apertus import ApertusBridge
 
 from contextlib import suppress
 with suppress(ImportError):
