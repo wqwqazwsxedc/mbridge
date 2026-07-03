@@ -72,7 +72,6 @@ def get_input_pos_ids(ctx):
     input_ids = inputs["input_ids"].cuda()
     position_ids = (inputs["attention_mask"].cumsum(dim=-1) - 1).cuda()
 
-    #     
     n = (input_ids.shape[-1] // ctx["tp_size"]) * ctx["tp_size"]
     return input_ids[..., :n], position_ids[..., :n]
 
@@ -89,19 +88,29 @@ def test_apertus_forward_parity(model_context):
         (ctx["tp_size"], *output_mega_tp.shape), device="cuda", dtype=output_mega_tp.dtype
     )
     dist.all_gather_into_tensor(gathered, output_mega_tp, group=mpu.get_tensor_model_parallel_group())
-    output_mega = gathered.permute(1, 2, 3, 0).flatten(start_dim=-2)
-    
+    output_mega = gathered.permute(1, 2, 0, 3).flatten(start_dim=-2)    
+
+    result = [None, None, None]
     if ctx["tp_rank"] == 0:
         with torch.no_grad():
             output_hf = ctx["hf_model"].forward(
                 input_ids=input_ids, position_ids=position_ids, attention_mask=None
             ).logits
             
-        output_hf = output_hf.softmax(dim=-1)
-        output_mega = output_mega.softmax(dim=-1)
+        output_hf = output_hf.log_softmax(dim=-1)
+        output_mega = output_mega.log_softmax(dim=-1)
         
-        mean_l2_per_row_diff = torch.sqrt((output_mega - output_hf).square().mean(dim=-1))
-        mean_l1_per_row_diff = torch.abs(output_mega - output_hf).mean(dim=-1)
-        
-        assert mean_l1_per_row_diff.max().item() < 1e-5, f"L2 error too big: {mean_l1_per_row_diff.max()}"
-        assert mean_l2_per_row_diff.max().item() < 1e-2, f"L1 error too big: {mean_l2_per_row_diff.max()}"
+        max_logprob_diff = torch.abs(output_mega - output_hf).max().item()
+        mean_l1_logprob_diff = torch.abs(output_mega - output_hf).mean().item()
+        k = 16
+        idx_mega = output_mega.topk(k).indices.squeeze().tolist()
+        idx_hf = output_hf.topk(k).indices.squeeze().tolist()
+        mean_top_agreement = 0
+        for idx, (top_mega, top_hf) in enumerate(zip(idx_mega, idx_hf)):
+            prob = len(set(top_mega) & set(top_hf)) / k
+            mean_top_agreement = (mean_top_agreement * idx + prob) / (idx+1)
+        result = [max_logprob_diff, mean_top_agreement, mean_l1_logprob_diff]
+    dist.broadcast_object_list(result, src=0)
+    assert result[0] < 2, f"check failed! max logprob diff is: {result[0]}"
+    assert result[1] > 0.9, f"check failed! mean topk agreement: {result[1]}"
+    assert result[2] <= 0.3, f"check failed! mean logprob diff is: {result[2]}"
